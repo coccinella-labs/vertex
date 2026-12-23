@@ -19,7 +19,7 @@ import {
 import {
   generateTitle, getEffectiveApiKey, HAS_BUILT_IN_KEY,
   FREE_MESSAGE_LIMIT, streamChatCompletion, BUILT_IN_API_KEY,
-  buildPayloadMessages, isVisionError,
+  buildPayloadMessages, isVisionError, readChatStream,
 } from '@/lib/openrouter';
 import { CHANGELOG } from '@/lib/changelog';
 import type { ChatMode, CodebaseIndex } from '@/types';
@@ -32,8 +32,44 @@ function check(ui: string, name: string, cond: boolean, extra = '') {
   else { fail++; console.log(`[FAIL] [UI: ${ui}] ${name} ${extra}`); }
 }
 
+async function checkChatStream() {
+  const encode = (text: string) => new TextEncoder().encode(text);
+  const line = (text: string) => 'data: ' + JSON.stringify({ choices: [{ delta: { content: text } }] });
+  const first = line('ação');
+  const next = line('next');
+
+  async function read(parts: Uint8Array[], stop = false) {
+    const ctrl = new AbortController();
+    const tokens: string[] = [];
+    const body = new ReadableStream<Uint8Array>({
+      start(c) { for (const part of parts) c.enqueue(part); c.close(); },
+    });
+    try {
+      await readChatStream(body, ctrl.signal, token => {
+        tokens.push(token);
+        if (stop) ctrl.abort();
+      });
+    } catch (e) {
+      if (!stop || e !== ctrl.signal.reason) throw e;
+      return 'aborted:' + tokens.join('|');
+    }
+    return tokens.join('|');
+  }
+
+  const wire = encode(first + '\r\n\r\n' + next);
+  const bytes = Array.from(wire, b => Uint8Array.of(b));
+  check('Chat', 'UTF-8 and CRLF across reads, final JSON at EOF', await read(bytes) === 'ação|next');
+  check('Chat', 'multiple events and truncated tail',
+    await read([encode(first + '\r\r' + next + '\n\ndata: {')]) === 'ação|next');
+  check('Chat', 'DONE stops inside a chunk',
+    await read([encode(first + '\n\ndata: [DONE]\n\n' + next + '\n')]) === 'ação');
+  check('Chat', 'abort in callback stops before next token',
+    await read([encode(first + '\n\n' + next + '\n')], true) === 'aborted:ação');
+}
+
 async function main() {
   console.log('VERTEX UI-parity: every browser action, checked from CLI\n');
+  await checkChatStream();
 
   // A. Attach repository (AttachBar Analyze + pasting a link in chat)
   check('AttachBar', 'parse full GitHub URL', parseGitHubUrl('https://github.com/facebook/react')?.repo === 'react');

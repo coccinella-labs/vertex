@@ -105,32 +105,49 @@ export async function streamChatCompletion(opts: StreamOptions): Promise<void> {
 
   if (!res.body) throw new Error('No response body');
 
-  const reader = res.body.getReader();
+  await readChatStream(res.body, signal, onToken);
+}
+
+export async function readChatStream(
+  body: ReadableStream<Uint8Array>, signal: AbortSignal, onToken: StreamOptions['onToken'],
+): Promise<void> {
+  signal.throwIfAborted();
+  const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split('\n');
-    buffer = lines.pop() ?? '';
-
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed || !trimmed.startsWith('data:')) continue;
-      const data = trimmed.slice(5).trim();
-      if (data === '[DONE]') return;
-
-      try {
-        const json = JSON.parse(data);
-        const token = json?.choices?.[0]?.delta?.content;
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      // OpenRouter sends one JSON value per data line. On clean EOF accept
+      // a complete final value even without a newline. Ignore partial JSON.
+      buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r\n|\r|\n/);
+      buffer = done ? '' : lines.pop() ?? '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+        const data = trimmed.slice(5).trim();
+        if (data === '[DONE]') {
+          cancel();
+          return;
+        }
+        let token;
+        try {
+          token = JSON.parse(data)?.choices?.[0]?.delta?.content;
+        } catch {
+          continue;
+        }
         if (token) onToken(token);
-      } catch {
-        // skip malformed chunk
+        signal.throwIfAborted();
       }
+      if (done) return;
     }
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    reader.releaseLock();
   }
 }
 
